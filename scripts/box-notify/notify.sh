@@ -1,11 +1,12 @@
 #!/bin/sh
-# usage: notify.sh "title" "content"  -> sends to configured channel(s)
-# channels are read from /root/notify.conf (WeCom webhook and/or pushplus)
-TITLE="$1"; CONTENT="$2"
-python3 - "$TITLE" "$CONTENT" <<'PYEOF'
+# usage: notify.sh "title" "content" [md]
+#   default: WeCom text message
+#   md:      WeCom markdown message (better mobile rendering)
+TITLE="$1"; CONTENT="$2"; MODE="$3"
+python3 - "$TITLE" "$CONTENT" "$MODE" <<'PYEOF'
 import json, sys, urllib.request
 
-title, content = sys.argv[1], sys.argv[2]
+title, content, mode = sys.argv[1], sys.argv[2], (sys.argv[3] if len(sys.argv) > 3 else '')
 conf = {}
 for line in open('/root/notify.conf'):
     line = line.strip()
@@ -13,42 +14,21 @@ for line in open('/root/notify.conf'):
         k, v = line.split('=', 1)
         conf[k.strip()] = v.strip()
 
-def post(url, payload):
-    data = json.dumps(payload).encode()
-    req = urllib.request.Request(url, data=data, headers={'Content-Type': 'application/json'})
-    return urllib.request.urlopen(req, timeout=10).read().decode()[:150]
-
-results = []
-
-token = conf.get('PUSHPLUS_TOKEN', '')
-if token:
-    try:
-        r = post('https://www.pushplus.plus/send',
-                 {'token': token, 'title': title, 'content': content, 'template': 'txt'})
-        results.append('pushplus: ' + r)
-    except Exception as e:
-        results.append('pushplus failed: ' + str(e))
-
-wtype = conf.get('WEBHOOK_TYPE', '').lower()
 wurl = conf.get('WEBHOOK_URL', '')
-if wurl:
-    full = title + '\n' + content
-    try:
-        if wtype == 'wecom':
-            r = post(wurl, {'msgtype': 'text', 'text': {'content': full}})
-        elif wtype == 'dingtalk':
-            r = post(wurl, {'msgtype': 'text', 'text': {'content': full}})
-        elif wtype == 'feishu':
-            r = post(wurl, {'msg_type': 'text', 'content': {'text': full}})
-        else:
-            r = post(wurl, {'title': title, 'content': content})
-        results.append('webhook(' + (wtype or 'generic') + '): ' + r)
-    except Exception as e:
-        results.append('webhook failed: ' + str(e))
+if not wurl:
+    print('WEBHOOK_URL empty, not sent')
+    sys.exit(0)
 
-if not results:
-    print('no channel configured (PUSHPLUS_TOKEN / WEBHOOK_URL both empty), not sent')
+if mode == 'md':
+    payload = {'msgtype': 'markdown', 'markdown': {'content': content}}
 else:
-    for r in results:
-        print(r)
+    payload = {'msgtype': 'text', 'text': {'content': title + '\n' + content}}
+
+data = json.dumps(payload).encode()
+req = urllib.request.Request(wurl, data=data, headers={'Content-Type': 'application/json'})
+try:
+    resp = urllib.request.urlopen(req, timeout=10).read().decode()
+    print('webhook resp:', resp[:150])
+except Exception as e:
+    print('webhook failed:', e)
 PYEOF
