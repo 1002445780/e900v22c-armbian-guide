@@ -212,7 +212,7 @@ systemctl daemon-reload && systemctl enable --now glances-web
 
 脚本在 [`scripts/box-notify/`](scripts/box-notify/)：
 - `notify.conf.example` → 复制为 `/root/notify.conf`，填入你的 webhook key 和阈值
-- `notify.sh` / `health-check.sh` / `daily-report.py` → 拷到盒子 `/root/` 并 `chmod 700`（日报由 cron 用 `python3` 运行，内容含今日/昨日查询、热门域名、活跃设备、近 7 日拦截率）
+- `notify.sh` / `health-check.sh` / `daily-report.py` → 拷到盒子 `/root/` 并 `chmod 700`（日报由 cron 用 `python3` 运行，企业微信 Markdown 卡片：系统状态、每日流量统计、DNS 查询与热门厂商、上游延迟、服务健康）
 - `box-notify.cron` → 放到 `/etc/cron.d/`
 
 ⚠️ 坑：**不要"每拦一条广告就推一条"**（一天几百条，企业微信限频 20 条/分钟）。聚合推送 + 冷却期才是正确姿势。
