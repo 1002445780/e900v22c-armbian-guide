@@ -1,10 +1,43 @@
 #!/usr/bin/env python3
-# E900V22C enhanced daily report (runs 21:30 via /etc/cron.d/box-notify)
+# E900V22C daily report v4 - mobile-friendly WeCom markdown
+# Runs 21:30 via /etc/cron.d/box-notify
+# v4: remove all ad-blocking content; add daily traffic accounting (24h + rolling 7-day)
 import json, os, subprocess, time, urllib.request, http.cookiejar
 from datetime import datetime
 
 CONF = '/root/notify.conf'
-STATE = '/var/tmp/agh-daily.state'
+STATE = '/var/tmp/agh-daily.state'      # last-run interface counters (rx=, tx=)
+NET_HIST = '/var/tmp/net-daily.state'   # one line per day: YYYY-MM-DD rx_mb tx_mb
+HEALTH_STATE = '/var/tmp/box-health.state'
+
+VENDOR_MAP = [
+    ('weixin.qq.com', '微信'), ('wechat', '微信'),
+    ('weixin', '微信'), ('qq.com', '腾讯'), ('gtimg', '腾讯'), ('qpic', '腾讯'),
+    ('tencent', '腾讯'), ('myapp', '腾讯'),
+    ('baidu', '百度'), ('bdstatic', '百度'),
+    ('aliyun', '阿里'), ('alibaba', '阿里'), ('alicdn', '阿里'),
+    ('taobao', '阿里'), ('tmall', '阿里'), ('alipay', '阿里'),
+    ('hicloud', '华为'), ('huawei', '华为'), ('dbankcloud', '华为'),
+    ('xiaomi', '小米'), ('miui', '小米'), ('mi.com', '小米'),
+    ('heytap', 'OPPO'), ('oppo', 'OPPO'), ('coloros', 'OPPO'),
+    ('vivo', 'vivo'), ('iqoo', 'vivo'),
+    ('meizu', '魅族'), ('flyme', '魅族'),
+    ('apple', '苹果'), ('icloud', '苹果'), ('mzstatic', '苹果'),
+    ('googleapis', '谷歌'), ('gstatic', '谷歌'), ('google.com', '谷歌'),
+    ('youtube', '谷歌'), ('crashlytics', '谷歌'),
+    ('facebook', 'Meta'), ('fbcdn', 'Meta'), ('instagram', 'Meta'), ('whatsapp', 'Meta'),
+    ('microsoft', '微软'), ('msn.com', '微软'), ('bing', '微软'),
+    ('office', '微软'), ('live.com', '微软'), ('windowsupdate', '微软'),
+    ('netflix', 'Netflix'), ('cloudflare', 'Cloudflare'), ('akamai', 'CDN'),
+    ('jd.com', '京东'), ('360buyimg', '京东'),
+    ('pdd', '拼多多'), ('yangkeduo', '拼多多'),
+    ('bilibili', 'B站'), ('hdslb', 'B站'),
+    ('douyin', '字节'), ('byteimg', '字节'), ('snssdk', '字节'), ('bytedance', '字节'),
+    ('kuaishou', '快手'), ('gifshow', '快手'),
+    ('zhihu', '知乎'), ('weibo', '新浪'), ('sina', '新浪'),
+    ('netease', '网易'), ('163.com', '网易'),
+    ('umeng', '友盟'), ('bugly', '腾讯'),
+]
 
 def conf_get(key, default=''):
     try:
@@ -16,78 +49,136 @@ def conf_get(key, default=''):
         pass
     return default
 
-def read(path, default=None):
+def read(path, default=''):
     try:
         return open(path).read()
     except Exception:
         return default
 
+def fmt_mb(mb):
+    mb = int(mb)
+    if mb >= 1024:
+        return f'{mb / 1024:.1f}G'
+    return f'{mb}M'
+
 def human_uptime():
     s = float((read('/proc/uptime') or '0').split()[0])
     d, h = int(s // 86400), int(s % 86400 // 3600)
-    m = int(s % 3600 // 60)
-    return f'{d}天{h}小时' if d else f'{h}小时{m}分'
+    return f'{d}天{h}h' if d else f'{h}小时'
 
 def sysinfo():
     mb = {}
-    for line in (read('/proc/meminfo') or '').splitlines():
+    for line in read('/proc/meminfo').splitlines():
         parts = line.split()
         if len(parts) >= 2:
             mb[parts[0].rstrip(':')] = int(parts[1])
     total = mb.get('MemTotal', 0) // 1024
     avail = mb.get('MemAvailable', 0) // 1024
-    used = total - avail
-    mem = f'{used}/{total}MB({used * 100 // max(total,1)}%)'
+    used_pct = (total - avail) * 100 // max(total, 1)
     st = os.statvfs('/')
-    disk = f'{(st.f_blocks - st.f_bfree) * 100 // max(st.f_blocks,1)}%'
+    disk = (st.f_blocks - st.f_bfree) * 100 // max(st.f_blocks, 1)
     temp = 0
     raw = read('/sys/class/thermal/thermal_zone0/temp')
     if raw:
         temp = int(int(raw.strip()) / 1000)
-    load = ' '.join((read('/proc/loadavg') or '0 0 0').split()[:1])
-    return mem, disk, temp, load
+    load = (read('/proc/loadavg') or '0').split()[0]
+    return used_pct, disk, temp, load
 
-def net_delta():
+def net_section():
     rx = tx = 0
-    for line in (read('/proc/net/dev') or '').splitlines():
+    for line in read('/proc/net/dev').splitlines():
         if 'eth0' in line:
-            parts = line.split(':')[1].split()
-            rx, tx = int(parts[0]), int(parts[8])
+            p = line.split(':')[1].split()
+            rx, tx = int(p[0]), int(p[8])
+
     prev = {}
-    txt = read(STATE) or ''
-    for line in txt.splitlines():
+    for line in read(STATE).splitlines():
         if '=' in line:
             k, v = line.split('=', 1)
             prev[k.strip()] = v.strip()
-    out = ''
+
+    delta = None
     try:
-        if 'rx' in prev and prev['rx']:
-            out = f"24h流量 ↓{(rx - int(prev['rx'])) // 1048576}MB ↑{(tx - int(prev['tx'])) // 1048576}MB"
+        if prev.get('rx'):
+            delta = ((rx - int(prev['rx'])) // 1048576, (tx - int(prev['tx'])) // 1048576)
     except Exception:
         pass
     try:
-        with open(STATE, 'w') as f:
-            f.write(f'rx={rx}\ntx={tx}\n')
+        open(STATE, 'w').write(f'rx={rx}\ntx={tx}\n')
     except Exception:
         pass
-    return out
+
+    hist = []
+    for line in read(NET_HIST).splitlines():
+        parts = line.split()
+        if len(parts) == 3:
+            try:
+                hist.append((parts[0], int(parts[1]), int(parts[2])))
+            except Exception:
+                pass
+    today = datetime.now().strftime('%Y-%m-%d')
+    if delta:
+        hist = [h for h in hist if h[0] != today]
+        hist.append((today, delta[0], delta[1]))
+    hist = hist[-7:]
+    try:
+        open(NET_HIST, 'w').write('\n'.join(f'{d} {r} {t}' for d, r, t in hist) + '\n')
+    except Exception:
+        pass
+
+    lines = []
+    if delta:
+        lines.append(f'近24h ↓{fmt_mb(delta[0])} ↑{fmt_mb(delta[1])}')
+    if hist:
+        wrx = sum(h[1] for h in hist)
+        wtx = sum(h[2] for h in hist)
+        days = len(hist)
+        lines.append(f'近{days}日 ↓{fmt_mb(wrx)} ↑{fmt_mb(wtx)}')
+        if days >= 2:
+            lines.append(f'日均 ↓{fmt_mb(wrx // days)} ↑{fmt_mb(wtx // days)}')
+    return lines
 
 def agh_stats():
-    user, pwd = conf_get('AGH_USER'), conf_get('AGH_PASS')
     cj = http.cookiejar.CookieJar()
     op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
-    login = json.dumps({'name': user, 'password': pwd}).encode()
+    login = json.dumps({'name': conf_get('AGH_USER'), 'password': conf_get('AGH_PASS')}).encode()
     op.open(urllib.request.Request('http://127.0.0.1:80/control/login', data=login,
             headers={'Content-Type': 'application/json'}), timeout=8).read()
     return json.load(op.open('http://127.0.0.1:80/control/stats', timeout=8))
 
-def fmt_top(lst, n=3, with_count=False, cut=26):
-    items = []
-    for d in (lst or [])[:n]:
-        for k, v in d.items():
-            k = k if len(k) <= cut else k[:cut - 1] + '…'
-            items.append(f'{k}({v})' if with_count else k)
-    return '、'.join(items)
+def brand(domain):
+    d = domain.lower()
+    for key, name in VENDOR_MAP:
+        if key in d:
+            return name
+    return '其他'
+
+def brands_of(lst, n=4):
+    seen = []
+    for d in (lst or [])[:12]:
+        for k in d:
+            b = brand(k)
+            if b not in seen:
+                seen.append(b)
+        if len(seen) >= n:
+            break
+    return ' · '.join(seen[:n]) if seen else '暂无'
+
+def upstream_line(s):
+    items = s.get('top_upstreams_responses') or []
+    total = sum(list(d.values())[0] for d in items) or 1
+    parts = []
+    for d in items[:3]:
+        key, cnt = list(d.items())[0]
+        pct = round(cnt * 100 / total)
+        if pct < 1:
+            continue
+        label = key.split('://')[0] if '://' in key else 'IP'
+        parts.append(f'{label} {pct}%')
+    avg = s.get('avg_processing_time') or 0
+    if avg:
+        parts.append(f'平均{round(avg * 1000)}ms')
+    return ' · '.join(parts)
 
 def agh_version():
     try:
@@ -108,52 +199,60 @@ def tailscale_online():
     except Exception:
         return 0
 
+def alert_status():
+    try:
+        last = int((read(HEALTH_STATE) or '0').strip())
+        if last and (time.time() - last) < 86400:
+            return '⚠️ 24h内有告警'
+    except Exception:
+        pass
+    return '✅ 无异常告警'
+
+def wan(n):
+    n = int(n)
+    return f'{n / 10000:.1f}万' if n >= 10000 else str(n)
+
 def main():
-    date = datetime.now().strftime('%Y-%m-%d')
-    mem, disk, temp, load = sysinfo()
-    net = net_delta()
+    now = datetime.now()
+    date = now.strftime('%m月%d日')
+    mem_pct, disk, temp, load = sysinfo()
+
+    L = []
+    L.append('## 📊 E900V22C 日报')
+    L.append(f'<font color="comment">{date} · {now.strftime("%H:%M")}</font>')
+    L.append('**🖥 系统**')
+    L.append(f'运行{human_uptime()} · 温度{temp}°C · 负载{load}')
+    L.append(f'内存{mem_pct}% · 磁盘{disk}%')
+
+    net_lines = net_section()
+    if net_lines:
+        L.append('**📶 网络流量**')
+        L.extend(net_lines)
+
     try:
         s = agh_stats()
-    except Exception as e:
+    except Exception:
         s = {}
-    qd = s.get('dns_queries') or []
-    bf = s.get('blocked_filtering') or []
-    tq, tb = (qd[-1] if qd else 0), (bf[-1] if bf else 0)
-    yq, yb = (qd[-2] if len(qd) > 1 else 0), (bf[-2] if len(bf) > 1 else 0)
-    rate = f'{tb * 100 // tq}%' if tq else '0%'
-    totalq, totalb = s.get('num_dns_queries', 0), s.get('num_blocked_filtering', 0)
-    trate = f'{totalb * 100 // totalq}%' if totalq else '0%'
-    rates = ' '.join(str(round(b * 100 / q)) if q else '0'
-                     for q, b in list(zip(qd, bf))[-7:])
-
-    lines = []
-    lines.append(f'【日报】E900V22C · {date}')
-    lines.append('')
-    sysline = f'🖥 运行{human_uptime()} · 温度{temp}°C · 负载{load}'
-    lines.append(sysline)
-    resline = f'💾 内存{mem} · 磁盘{disk}' + (f' · {net}' if net else '')
-    lines.append(resline)
-    lines.append('')
     if s:
-        lines.append(f'🛡 AdGuard 今日: 查询 {tq:,} · 拦截 {tb:,} ({rate})')
-        lines.append(f'   昨日: 查询 {yq:,} · 拦截 {yb:,}')
-        lines.append(f'   累计: {totalq:,} 查询 / {totalb:,} 拦截 ({trate})')
-        td = fmt_top(s.get('top_queried_domains'))
-        if td:
-            lines.append(f'   热门域名: {td}')
-        tbl = fmt_top(s.get('top_blocked_domains'))
-        if tbl:
-            lines.append(f'   拦截TOP: {tbl}')
-        tc = fmt_top(s.get('top_clients'), with_count=True, cut=40)
-        if tc:
-            lines.append(f'   活跃设备: {tc}')
-        if rates:
-            lines.append(f'   近7日拦截率: {rates}')
-        lines.append('')
-    lines.append(f"🛠 AGH {agh_version()} · Tailscale {tailscale_online()}台在线")
+        qd = s.get('dns_queries') or []
+        tq = qd[-1] if qd else 0
+        totalq = s.get('num_dns_queries', 0)
+        L.append('**🌐 DNS 查询**')
+        L.append(f'今日 {tq:,} 次 · 累计 {wan(totalq)}')
+        tv = brands_of(s.get('top_queried_domains'))
+        if tv:
+            L.append(f'热门厂商: {tv}')
+        up = upstream_line(s)
+        if up:
+            L.append('**🔗 上游线路**')
+            L.append(up)
 
-    msg = '\n'.join(lines)
-    subprocess.run(['/root/notify.sh', f'[日报] 盒子状态摘要 {date}', msg])
+    L.append('**🛠 服务健康**')
+    L.append(f'AGH {agh_version()} · {alert_status()}')
+    L.append(f'Tailscale {tailscale_online()} 台在线')
+
+    msg = '\n'.join(L)
+    subprocess.run(['/root/notify.sh', 'E900V22C 日报', msg, 'md'])
 
 if __name__ == '__main__':
     main()
