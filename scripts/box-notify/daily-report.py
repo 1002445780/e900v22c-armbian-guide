@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-# E900V22C daily report v4 - mobile-friendly WeCom markdown
+# E900V22C daily report v5 - mobile-friendly WeCom markdown
 # Runs 21:30 via /etc/cron.d/box-notify
-# v4: remove all ad-blocking content; add daily traffic accounting (24h + rolling 7-day)
+# v5: adds cache-hit-rate estimate (timing-based) to DNS section
 import json, os, subprocess, time, urllib.request, http.cookiejar
 from datetime import datetime
 
@@ -9,6 +9,8 @@ CONF = '/root/notify.conf'
 STATE = '/var/tmp/agh-daily.state'      # last-run interface counters (rx=, tx=)
 NET_HIST = '/var/tmp/net-daily.state'   # one line per day: YYYY-MM-DD rx_mb tx_mb
 HEALTH_STATE = '/var/tmp/box-health.state'
+QUERYLOG = '/opt/adguardhome/work/data/querylog.json'
+CACHE_SAMPLE = 30000                    # records sampled for cache-hit estimate
 
 VENDOR_MAP = [
     ('weixin.qq.com', '微信'), ('wechat', '微信'),
@@ -146,6 +148,33 @@ def agh_stats():
             headers={'Content-Type': 'application/json'}), timeout=8).read()
     return json.load(op.open('http://127.0.0.1:80/control/stats', timeout=8))
 
+def cache_hit_rate():
+    """Estimate cache-hit ratio from timing: answers <5ms are served from cache."""
+    try:
+        buf = []
+        with open(QUERYLOG) as f:
+            for line in f:
+                buf.append(line)
+                if len(buf) > CACHE_SAMPLE:
+                    buf.pop(0)
+        total = hits = 0
+        for line in buf:
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            e = r.get('Elapsed')
+            if e is None:
+                continue
+            total += 1
+            if e / 1e6 < 5:
+                hits += 1
+        if total:
+            return f'{hits * 100 // total}%'
+    except Exception:
+        pass
+    return None
+
 def brand(domain):
     d = domain.lower()
     for key, name in VENDOR_MAP:
@@ -242,6 +271,9 @@ def main():
         tv = brands_of(s.get('top_queried_domains'))
         if tv:
             L.append(f'热门厂商: {tv}')
+        hit = cache_hit_rate()
+        if hit:
+            L.append(f'缓存命中率 ≈ {hit}（估算）')
         up = upstream_line(s)
         if up:
             L.append('**🔗 上游线路**')
