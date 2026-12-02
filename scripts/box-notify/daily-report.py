@@ -149,26 +149,21 @@ def agh_stats():
     return json.load(op.open('http://127.0.0.1:80/control/stats', timeout=8))
 
 def cache_hit_rate():
-    """Estimate cache-hit ratio from timing: answers <5ms are served from cache."""
+    """Exact cache-hit ratio: sample recent querylog records, count Cached=true."""
     try:
-        buf = []
-        with open(QUERYLOG) as f:
-            for line in f:
-                buf.append(line)
-                if len(buf) > CACHE_SAMPLE:
-                    buf.pop(0)
+        import subprocess
+        out = subprocess.run(['tail', '-n', str(CACHE_SAMPLE), QUERYLOG],
+                             capture_output=True, text=True, timeout=120).stdout
         total = hits = 0
-        for line in buf:
+        for line in out.splitlines():
             try:
                 r = json.loads(line)
             except Exception:
                 continue
-            e = r.get('Elapsed')
-            if e is None:
-                continue
-            total += 1
-            if e / 1e6 < 5:
-                hits += 1
+            if 'Cached' in r:
+                total += 1
+                if r['Cached']:
+                    hits += 1
         if total:
             return f'{hits * 100 // total}%'
     except Exception:
@@ -273,7 +268,7 @@ def main():
             L.append(f'热门厂商: {tv}')
         hit = cache_hit_rate()
         if hit:
-            L.append(f'缓存命中率 ≈ {hit}（估算）')
+            L.append(f'缓存命中率 {hit}')
         up = upstream_line(s)
         if up:
             L.append('**🔗 上游线路**')
