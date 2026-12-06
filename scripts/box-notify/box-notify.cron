@@ -1,4 +1,6 @@
-# E900V22C box notify cron
+# E900V22C box notify: health check every 5 min, daily report 21:30
 # Place at /etc/cron.d/box-notify (mode 644, must end with a newline)
+# The report is the Python script: the old daily-report.sh was removed.
+# Use daily-report-image.py instead if you install Pillow + a CJK font.
 */5 * * * * root /root/health-check.sh >/dev/null 2>&1
-30 21 * * * root /root/daily-report.sh >/dev/null 2>&1
+30 21 * * * root python3 /root/daily-report.py >/dev/null 2>&1
