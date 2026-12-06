@@ -98,7 +98,7 @@ adb -s 盒子IP:5555 exec-out "dd if=/dev/block/system bs=1048576 2>/dev/null | 
 
 ## 步骤 4：U 盘引导 Armbian
 
-1. 用 [Rufus](https://rufus.ie) 把 ophub 镜像写入启动 U 盘（或用 `write-usb.ps1` 类似的裸写脚本）
+1. 用 [Rufus](https://rufus.ie) 把 ophub 镜像写入启动 U 盘（Windows 下也可用 `dd`/`diskpart` 裸写镜像，原理相同）
 2. U 盘插盒子**靠近电源口的 USB 口**
 3. ADB 发引导命令：`adb shell reboot update`
 4. 盒子重启跑 Linux 启动码（正常现象），等 2-3 分钟后扫描局域网 22 端口找 Armbian 的新 IP（IP 会变，MAC 不一样了）
@@ -167,11 +167,14 @@ rm -f /etc/resolv.conf && ln -s /run/systemd/resolve/resolv.conf /etc/resolv.con
 mkdir -p /opt/adguardhome/work /opt/adguardhome/conf
 docker run --name adguardhome --restart unless-stopped \
   --log-opt max-size=10m --log-opt max-file=3 \
+  -e TZ=Asia/Shanghai \
   -v /opt/adguardhome/work:/opt/adguardhome/work \
   -v /opt/adguardhome/conf:/opt/adguardhome/conf \
   -p 53:53/tcp -p 53:53/udp -p 3000:3000/tcp -p 80:80/tcp \
   -d adguard/adguardhome
 ```
+
+⚠️ **坑（血泪教训）：必须加 `-e TZ=Asia/Shanghai`**。不加则容器跑在 UTC，AGH 按 UTC 切日——每天北京时间 08:00 当日统计就归零，querylog 时间也差 8 小时。若容器已经建好才发现，重建后还要用 bbolt 工具把 `stats.db` 里的小时 bucket ID 整体 +8 才能对齐历史数据（详见本项目 commit 记录）。
 
 ⚠️ 坑：Docker Hub 直连超时。`/etc/docker/daemon.json` 配多个镜像源，且 `docker.m.daocloud.io` 会卡在最后一层不动，此时**显式**拉取：`docker pull docker.1ms.run/adguard/adguardhome`（实测成功）。
 
@@ -208,12 +211,13 @@ systemctl daemon-reload && systemctl enable --now glances-web
 
 ## 步骤 11：告警推送（cron + 企业微信 webhook）
 
-零常驻内存的方案：cron 每 5 分钟巡检（容器存活/DNS 解析/温度/负载/磁盘/内存），异常时推企业微信群机器人，30 分钟冷却防轰炸；每天 21:30 推日报（含 AdGuard 24h 查询/拦截统计）。
+零常驻内存的方案：cron 每 5 分钟巡检（容器存活 / DNS 解析与延迟 / 温度 / 负载 / 磁盘 / 内存 / NTP 同步 / 网口硬件错误），异常时推企业微信群机器人，30 分钟冷却防轰炸；每天 21:30 推日报（今日查询量、累计查询、缓存命中率、DoH/DoT 上游占比、系统状态与最近事件）。
 
 脚本在 [`scripts/box-notify/`](scripts/box-notify/)：
 - `notify.conf.example` → 复制为 `/root/notify.conf`，填入你的 webhook key 和阈值
-- `notify.sh` / `health-check.sh` / `daily-report.py` → 拷到盒子 `/root/` 并 `chmod 700`（日报由 cron 用 `python3` 运行，企业微信 Markdown 卡片：系统状态、每日流量统计、DNS 查询与热门厂商、上游延迟、服务健康）
-- `box-notify.cron` → 放到 `/etc/cron.d/`
+- `notify.sh` / `health-check.sh` / `daily-report.py` → 拷到盒子 `/root/` 并 `chmod 700`（日报由 cron 用 `python3` 运行；注意 cron 里要写 `python3 /root/daily-report.py`，不能写 `daily-report.sh`——旧 shell 版已删除）
+- `daily-report-image.py`（可选）→ 图片版日报，需 `pip install pillow` + 中文字体 `fonts-wqy-zenhei`；渲染失败自动回退文字版。自包含实现，不依赖文字版已删除的函数
+- `box-notify.cron` → 放到 `/etc/cron.d/`（必须以 root 部署，脚本路径都在 `/root/`）
 
 ⚠️ 坑：**不要"每拦一条广告就推一条"**（一天几百条，企业微信限频 20 条/分钟）。聚合推送 + 冷却期才是正确姿势。
 
